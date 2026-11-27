@@ -560,6 +560,119 @@ static Prof* profForDevice(uint32_t id, uint16_t vid, uint16_t pid, const char* 
 
 static void switchPage(Kbd* k, uint8_t page);
 static void sendSlot(const Prof& p, uint8_t slot, bool down);
+static uint32_t pageId(uint32_t base, uint8_t page);
+
+// ── keyboard layouts ─────────────────────────────────────────────────────
+// How a keyboard looks, for the web page to draw: one per keyboard (all its
+// pages share it), stored in NVS as "l<base id>". Written over serial by the
+// page or by an agent, so a new keyboard needs no firmware or page change:
+//   layout begin [<rotation 0|90|180|270>]
+//   layout key <x> <y> <w> <h> <usage hex|-> [label]   (key units, 0.1 steps)
+//   layout end        (saves)        layout clear        layout   (prints it)
+// Printed as: layout <base> <rotation> <n>, then "lk x y w h usage|- label" lines, then "layout end".
+struct LKey { uint8_t x, y, w, h, u; char cap[7]; };  // tenths of a key; u 0 = sends nothing the S3 sees
+static const int LAYOUT_MAX = 128;
+static LKey lkeys[LAYOUT_MAX];
+static int lN = 0;
+static uint8_t lRot = 0;  // quarter turns counter-clockwise
+static bool lOpen = false;
+static uint8_t lblob[2 + sizeof(LKey) * LAYOUT_MAX];
+
+// The keyboard the edited profile belongs to: its page 1 id.
+static uint32_t layoutBase() {
+  for (auto& k : kbds)
+    if (k.used && !k.gone && k.prof == editing) return k.baseId;
+  uint32_t id = editing->id;
+  for (uint32_t s : savedIds)
+    if (s)
+      for (uint8_t n = 1; n < 4; n++)
+        if (pageId(s, n) == id) return s;
+  return id;
+}
+
+static void layoutNvsKey(uint32_t base, char* k) { snprintf(k, 12, "l%08lx", (unsigned long)base); }
+
+static void layoutDump() {
+  uint32_t base = layoutBase();
+  char k[12];
+  layoutNvsKey(base, k);
+  size_t len = prefs.getBytesLength(k);
+  int n = 0;
+  uint8_t rot = 0;
+  if (len >= 2 && len <= sizeof(lblob) && prefs.getBytes(k, lblob, len) == len) {
+    rot = lblob[0];
+    n = min((int)lblob[1], (int)((len - 2) / sizeof(LKey)));
+  }
+  Serial.printf("layout %08lx %d %d\n", (unsigned long)base, rot * 90, n);
+  for (int i = 0; i < n; i++) {
+    LKey e;
+    memcpy(&e, lblob + 2 + i * sizeof(LKey), sizeof(LKey));
+    e.cap[6] = 0;
+    char u[4] = "-";
+    if (e.u) snprintf(u, sizeof(u), "%02x", e.u);
+    Serial.printf("lk %d.%d %d.%d %d.%d %d.%d %s%s%s\n", e.x / 10, e.x % 10, e.y / 10, e.y % 10, e.w / 10, e.w % 10,
+                  e.h / 10, e.h % 10, u, e.cap[0] ? " " : "", e.cap);
+  }
+  Serial.println("layout end");
+}
+
+static uint8_t tenths(const char* a, uint8_t dflt) {
+  if (!a) return dflt;
+  long v = lroundf(atof(a) * 10);
+  return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+static void layoutCommand(char* sub) {
+  if (!sub) { layoutDump(); return; }
+  if (!strcmp(sub, "begin")) {
+    char* r = strtok(nullptr, " ");
+    lRot = r ? (atoi(r) / 90) & 3 : 0;
+    lN = 0;
+    lOpen = true;
+    Serial.println("layout open");
+    return;
+  }
+  if (!strcmp(sub, "key")) {  // quiet, so a whole layout streams fast
+    if (!lOpen) { Serial.println("layout: send layout begin first"); return; }
+    if (lN >= LAYOUT_MAX) { Serial.println("layout: 128 keys at most"); return; }
+    char* x = strtok(nullptr, " ");
+    char* y = strtok(nullptr, " ");
+    char* w = strtok(nullptr, " ");
+    char* h = strtok(nullptr, " ");
+    char* u = strtok(nullptr, " ");
+    char* cap = strtok(nullptr, "");
+    if (!u) { Serial.println("layout: key <x> <y> <w> <h> <usage hex|-> [label]"); return; }
+    LKey e = {};
+    e.x = tenths(x, 0);
+    e.y = tenths(y, 0);
+    e.w = tenths(w, 10);
+    e.h = tenths(h, 10);
+    e.u = strcmp(u, "-") ? strtoul(u, nullptr, 16) : 0;
+    if (cap) strlcpy(e.cap, cap, sizeof(e.cap));
+    lkeys[lN++] = e;
+    return;
+  }
+  uint32_t base = layoutBase();
+  char k[12];
+  layoutNvsKey(base, k);
+  if (!strcmp(sub, "end")) {
+    if (!lOpen) { Serial.println("layout: nothing open"); return; }
+    lOpen = false;
+    lblob[0] = lRot;
+    lblob[1] = lN;
+    memcpy(lblob + 2, lkeys, lN * sizeof(LKey));
+    prefs.putBytes(k, lblob, 2 + lN * sizeof(LKey));
+    Serial.printf("layout saved %d keys to %08lx\n", lN, (unsigned long)base);
+    layoutDump();
+    return;
+  }
+  if (!strcmp(sub, "clear")) {
+    prefs.remove(k);
+    Serial.printf("layout cleared %08lx\n", (unsigned long)base);
+    return;
+  }
+  Serial.println("layout: begin | key | end | clear");
+}
 static void choppaKey(Prof& p, uint8_t u);
 static void choppaKeyUp(Prof& p, uint8_t u);
 
@@ -568,6 +681,10 @@ static void command(char* line) {
   if (!cmd) return;
   if (!strcmp(cmd, "list")) {
     profList();
+    return;
+  }
+  if (!strcmp(cmd, "layout")) {
+    layoutCommand(strtok(nullptr, " "));
     return;
   }
   if (!strcmp(cmd, "wifi")) {
@@ -982,17 +1099,16 @@ static void choppaKey(Prof& p, uint8_t u) {
         setBank(p, p.map[0][p.holdKeys[p.holdN - 1]].arg & 3);
       }
       if (p.fxHeld[FX_PUNCH] || p.armHeld) {
-        // Momentary record over chop n: ARM on, FLEX PUNCH on (so the punch runs
-        // until /rec/stop, not the chop's length), punch; the pad's release stops it.
+        // Momentary punch (Choppa 1.13.4+): /pad/{n}/rec 1 records over chop n
+        // at once, no ARM or confirm; the pad's release sends 0. FLEX PUNCH on
+        // lets it run as long as the pad is held instead of the chop's length.
         p.armUsed = true;
         if (p.recKey) return;  // one take at a time
         p.recKey = u;
-        oscSend(p, "rec/arm", 'i', 1);
+        p.recPad = k.arg - 1;
         oscSend(p, "rec/flex-punch", 'i', 1);
-        oscSend(p, "rec/punch", 'i', k.arg - 1);
-        punchProf = &p;
-        punchAt = millis();
-        punchStop = false;
+        snprintf(path, sizeof(path), "pad/%d/rec", p.recPad);
+        oscSend(p, path, 'i', 1);
         return;
       }
       float semi = (p.fxHeld[FX_UP12] ? 12.f : 0.f) - (p.fxHeld[FX_DOWN12] ? 12.f : 0.f);
@@ -1041,8 +1157,9 @@ static void choppaKeyUp(Prof& p, uint8_t u) {
   p.downAct[u] = {ACT_NONE, 0};
   if (k.act == ACT_PAD && p.recKey == u) {
     p.recKey = 0;
-    if (punchProf == &p) punchStop = true;  // not confirmed yet: stop right after
-    else oscSend(p, "rec/stop", 0);
+    char path[24];
+    snprintf(path, sizeof(path), "pad/%d/rec", p.recPad);
+    oscSend(p, path, 'i', 0);
     return;
   }
   if (k.act == ACT_ARM) {

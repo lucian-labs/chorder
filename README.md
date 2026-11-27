@@ -12,6 +12,7 @@ Any USB keyboard in, OSC out. An ESP32-S3 reads a plugged-in keyboard as a USB h
 1. Plug the S3's serial (CH343) port into the computer and a keyboard into its OTG port.
 2. Open the [chorder page](https://brototype.lucianlabs.ca/chorder.html), click **flash chorder firmware** and pick the S3's port.
 3. Connect, add your WiFi network in the WiFi panel (2.4 GHz only), and map keys.
+4. New keyboard? Tell your AI what you plugged in and point it at [AGENTS.md](AGENTS.md): it draws the keyboard onto the S3 (through the cable, or as JSON you paste into the page), no firmware change needed.
 
 ## Hardware
 
@@ -25,6 +26,8 @@ Any USB keyboard in, OSC out. An ESP32-S3 reads a plugged-in keyboard as a USB h
 - **Pages.** Hold ⌘ (GUI) and press 1–4 on the keyboard to switch between up to 4 profiles for the same keyboard, e.g. one per app. The S3 remembers the last page.
 - **Sends.** A key can fire one of its profile's send slots: `path` (trigger), `path hold` (1 on press, 0 on release), `path i 3`, `path f 0.5`, `path s text`. Paths are under the target's prefix unless they start with `/`.
 - **Targets.** `auto` sends to the Choppa it discovers on the LAN (else broadcast), an IP sends there, and `usb` sends down the serial cable as SLIP frames; `chorder_host/relay.py` on the computer forwards them to `127.0.0.1:<port>` for apps that only listen locally.
+- **Drawings.** Each keyboard's layout for the page (key positions, widths, rotation) is stored on the S3 too, written by the page (drag keys, paste layout JSON) or by an agent with `chorder_host/chorder.py`. See [AGENTS.md](AGENTS.md) and [layouts/](layouts/).
+- **Momentary record.** Hold a key set to ARM (or PUNCH) and press a pad: that chop records while the pad is held (`/pad/{n}/rec 1`, then `0`; Choppa 1.13.4+).
 - **WiFi.** Up to 3 networks set from the web panel are stored on the S3 and tried in order, then any compiled in from `secrets.h`. Passwords are never printed back.
 
 ## Build it yourself
@@ -49,5 +52,7 @@ Your own build can also go on from the browser: the chorder page's **your own bu
   - `list`, `select <id|default>`, `name <text>`, `target <ip|auto|usb> <port> <prefix>`, `forget <id>`
   - `send <slot> [<spec>]`, `fire <slot>`, `page <1-4>`
   - `wifi`, `wifi set <1-3> <ssid><TAB><password>`, `wifi forget <1-3>`, `wifi join`
+  - `layout`, `layout begin [<rotation>]`, `layout key <x> <y> <w> <h> <usage hex|-> [label]`, `layout end`, `layout clear` (see AGENTS.md)
+  - `key <usage hex> <1|0>`: press or release a key on the edited profile, for testing
 - Wired OSC: `0xC0, SLIP-escaped [port hi, port lo, OSC packet], 0xC0`
 - Choppa: UDP 9108, replies on 9109, discovery via announce on 9099
