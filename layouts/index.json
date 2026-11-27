@@ -1,0 +1,4 @@
+{
+ "_about": "Keyboard drawings by USB VID:PID (uppercase hex, as the chorder page shows it). The chorder page writes the matching one to the S3 when the S3 has none, or when the file's rev is newer than the one this browser applied, unless the drawing was edited on the page.",
+ "320F:5000": "redragon-k585.json"
+}
