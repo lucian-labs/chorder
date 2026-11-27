@@ -285,8 +285,8 @@ static void choppaPoll() {
 //
 // Every keyboard gets a profile — keymap + OSC target — keyed by a hash of
 // its VID, PID and serial number, so swapping keyboards swaps the mapping and
-// the endpoint. A keyboard seen for the first time gets a copy of the default
-// profile, saved at once. The profile being edited is the last keyboard
+// the endpoint. A keyboard seen for the first time gets a blank profile (the
+// default's target, nothing mapped), saved at once. The profile being edited is the last keyboard
 // plugged in or typed on (printed as "editing <id> <name>").
 //
 // Serial protocol (page → S3):
@@ -544,9 +544,11 @@ static Prof* profForDevice(uint32_t id, uint16_t vid, uint16_t pid, const char* 
   Prof* d = profLoad(0);
   p = profAlloc(id);
   if (!p) return d;  // no RAM slot left: play on the default
+  // A new keyboard (or page) starts blank: nothing mapped, no sends, the
+  // default's target, so it does nothing until it is set up from the page.
   memcpy(&p->h, &d->h, sizeof(ProfHead));
-  memcpy(p->map, d->map, sizeof(p->map));
-  memcpy(p->sends, d->sends, sizeof(p->sends));
+  memset(p->map, 0, sizeof(p->map));
+  memset(p->sends, 0, sizeof(p->sends));
   sendsSave(*p);
   p->h.vid = vid;
   p->h.pid = pid;

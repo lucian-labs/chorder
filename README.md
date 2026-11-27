@@ -21,7 +21,7 @@ Any USB keyboard in, OSC out. An ESP32-S3 reads a plugged-in keyboard as a USB h
 
 ## How it works
 
-- **Profiles.** Every keyboard is identified by its VID, PID and serial number. The first time one is plugged in it gets a copy of the default profile, saved in NVS: a keymap (two layers), an OSC target (host, port, address prefix), a name and 16 send slots.
+- **Profiles.** Every keyboard is identified by its VID, PID and serial number. The first time one is plugged in it gets a blank profile, saved in NVS: a keymap (two layers, empty), an OSC target (host, port, address prefix, copied from the default), a name and 16 send slots. Set it up from the chorder page.
 - **Pages.** Hold ⌘ (GUI) and press 1–4 on the keyboard to switch between up to 4 profiles for the same keyboard, e.g. one per app. The S3 remembers the last page.
 - **Sends.** A key can fire one of its profile's send slots: `path` (trigger), `path hold` (1 on press, 0 on release), `path i 3`, `path f 0.5`, `path s text`. Paths are under the target's prefix unless they start with `/`.
 - **Targets.** `auto` sends to the Choppa it discovers on the LAN (else broadcast), an IP sends there, and `usb` sends down the serial cable as SLIP frames; `chorder_host/relay.py` on the computer forwards them to `127.0.0.1:<port>` for apps that only listen locally.
