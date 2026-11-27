@@ -114,6 +114,7 @@ static IPAddress choppaIP;
 static bool choppaKnown = false;
 static bool netUp = false;
 static uint32_t lastPing = 0;
+static uint32_t feedbackAt = 0;  // millis() of the last packet on 9109 (Choppa answers there)
 
 static size_t oscPad(uint8_t* b, size_t n, const char* s) {
   size_t l = strlen(s);
@@ -178,6 +179,8 @@ static void wifiJoin(int n) {
   Serial.printf("wifi: none of my networks among %d 2.4 GHz networks (hotspot: Maximize Compatibility)\n", n);
 }
 
+static void appStatus();  // after the OSC code
+
 // `wifi` status lines (never the passwords):
 //   wifi status <up|down> <ip|-> <rssi> <ssid>   wifi choppa <ip|none>
 //   wifi net <slot> <ssid>   wifi builtin <ssid>   wifi end
@@ -186,6 +189,7 @@ static void wifiStatus() {
   Serial.printf("wifi status %s %s %d %s\n", up ? "up" : "down", up ? WiFi.localIP().toString().c_str() : "-",
                 up ? (int)WiFi.RSSI() : 0, up ? WiFi.SSID().c_str() : "");
   Serial.printf("wifi choppa %s\n", choppaKnown ? choppaIP.toString().c_str() : "none");
+  appStatus();
   for (int i = 0; i < WNETS; i++)
     if (wnets[i].ssid[0]) Serial.printf("wifi net %d %s\n", i + 1, wnets[i].ssid);
 #ifdef WIFI_SSID
@@ -200,6 +204,8 @@ static void wifiJoinNow() {
   wifiJoin(n);
   WiFi.scanDelete();
 }
+
+static void punchConfirm(const char* what, const char* nonce);  // after the OSC code
 
 // Runs in the USB client task, so all sockets live on one task.
 static void choppaPoll() {
@@ -241,12 +247,22 @@ static void choppaPoll() {
   // address prefix, so anything arriving here names the phone.
   if (osc.parsePacket() > 0) {
     IPAddress from = osc.remoteIP();
-    char buf[48] = {0};
-    osc.read((uint8_t*)buf, sizeof(buf) - 1);
+    char buf[160] = {0};
+    int len = osc.read((uint8_t*)buf, sizeof(buf) - 1);
     osc.flush();
     if (from != WiFi.localIP()) {
+      feedbackAt = millis();
       choppaFound(from, "reply");
       Serial.printf("choppa says %s\n", buf);
+      // "<prefix>/confirm" ,ss <address> <nonce>: OSC strings pad to 4 bytes
+      if (len > 0 && strstr(buf, "/confirm") && !strstr(buf, "/refused")) {
+        int i = (strlen(buf) + 4) & ~3;
+        if (i < len && buf[i] == ',') {
+          int j = i + ((strlen(buf + i) + 4) & ~3);
+          int k = j < len ? j + ((strlen(buf + j) + 4) & ~3) : len;
+          if (k < len) punchConfirm(buf + j, buf + k);
+        }
+      }
     }
   }
   if (!choppaKnown && millis() - lastPing > 3000) {
@@ -542,6 +558,8 @@ static Prof* profForDevice(uint32_t id, uint16_t vid, uint16_t pid, const char* 
 
 static void switchPage(Kbd* k, uint8_t page);
 static void sendSlot(const Prof& p, uint8_t slot, bool down);
+static void choppaKey(Prof& p, uint8_t u);
+static void choppaKeyUp(Prof& p, uint8_t u);
 
 static void command(char* line) {
   char* cmd = strtok(line, " ");
@@ -613,6 +631,15 @@ static void command(char* line) {
     profSave(*editing);
     Serial.println("target saved");
     profDump();
+    return;
+  }
+  if (!strcmp(cmd, "key")) {  // key <usage hex> <1|0>: press or release on the edited profile (testing)
+    char* a = strtok(nullptr, " ");
+    char* d = strtok(nullptr, " ");
+    if (!a || !d) return;
+    uint8_t u = strtoul(a, nullptr, 16);
+    if (atoi(d)) choppaKey(*editing, u);
+    else choppaKeyUp(*editing, u);
     return;
   }
   if (!strcmp(cmd, "fire")) {  // test a send slot of the edited profile
@@ -751,6 +778,70 @@ static bool wired(const Prof& p) {
 
 static bool canSend(const Prof& p) { return netUp || wired(p); }
 
+// ── is the app hearing us? ───────────────────────────────────────────────
+// Every 5 s the edited profile's app gets <prefix>/ping at its target. WaveLoop
+// apps answer only the host they are paired with, with /pong to port + 1, so an
+// answer means the app hears and obeys the S3; silence means it is closed, off
+// the network, has REMOTE · OSC off, or is paired with another host (ALLOW).
+static WiFiUDP probe;
+static uint16_t probeBound = 0;
+static bool probeReady = false;
+static uint32_t probeId = 0;
+static Target probeTgt;
+static uint32_t probeSince = 0;
+static uint32_t lastAnswer = 0;
+static uint32_t lastProbe = 0;
+
+static void appProbe() {
+  if (!netUp || !editing) {
+    if (probeBound) { probe.stop(); probeBound = 0; }
+    probeReady = false;
+    return;
+  }
+  const Prof& p = *editing;
+  if (wired(p)) return;
+  uint16_t reply = p.h.tgt.port + 1;
+  if (!probeReady || probeId != p.id || memcmp(&probeTgt, &p.h.tgt, sizeof(Target))) {
+    probeReady = true;
+    probeId = p.id;
+    probeTgt = p.h.tgt;
+    probeSince = millis();
+    lastAnswer = 0;
+    lastProbe = 0;
+    if (probeBound) { probe.stop(); probeBound = 0; }
+    if (reply != CHOPPA_FEEDBACK && probe.begin(reply)) probeBound = reply;
+  }
+  if (reply == CHOPPA_FEEDBACK) {
+    if (feedbackAt > probeSince && feedbackAt > lastAnswer) lastAnswer = feedbackAt;
+  } else if (probeBound && probe.parsePacket() > 0) {
+    probe.flush();
+    lastAnswer = millis();
+  }
+  if (lastProbe && millis() - lastProbe < 5000) return;
+  lastProbe = millis();
+  char addr[64];
+  snprintf(addr, sizeof(addr), "%s/ping", p.h.tgt.prefix);
+  uint8_t b[80];
+  size_t n = oscPad(b, 0, addr);
+  n = oscPad(b, n, ",");
+  osc.beginPacket(targetIP(p), p.h.tgt.port);
+  osc.write(b, n);
+  osc.endPacket();
+}
+
+// wifi app <answered s ago | -1 never | wired> <ip:port> <prefix>
+static void appStatus() {
+  if (!editing) return;
+  const Prof& p = *editing;
+  if (wired(p)) {
+    Serial.printf("wifi app wired usb:%u %s\n", p.h.tgt.port, p.h.tgt.prefix);
+    return;
+  }
+  bool fresh = probeReady && probeId == p.id && lastAnswer;
+  long ago = fresh ? (long)((millis() - lastAnswer) / 1000) : -1;
+  Serial.printf("wifi app %ld %s:%u %s\n", ago, targetIP(p).toString().c_str(), p.h.tgt.port, p.h.tgt.prefix);
+}
+
 static void slipByte(uint8_t c) {
   if (c == 0xC0) { Serial.write(0xDB); Serial.write(0xDC); return; }
   if (c == 0xDB) { Serial.write(0xDB); Serial.write(0xDD); return; }
@@ -801,6 +892,24 @@ static void oscSend(const Prof& p, const char* path, char tag, int32_t iv = 0, c
   char addr[96];
   snprintf(addr, sizeof(addr), "%s/%s", p.h.tgt.prefix, path);
   oscTo(p, addr, tag, iv, sv, fv);
+}
+
+// Momentary record (ARM or PUNCH held + a pad): /rec/punch is destructive in
+// Choppa, so it asks back "/confirm /rec/punch <nonce>" and records only after
+// "/confirm <nonce>" within 5 s. The S3 confirms its own punch, asked for in the
+// last 2 s, and nothing else. A pad released before the confirm stops right after it.
+static Prof* punchProf = nullptr;
+static uint32_t punchAt = 0;
+static bool punchStop = false;
+
+static void punchConfirm(const char* what, const char* nonce) {
+  if (!punchProf || millis() - punchAt > 2000 || strcmp(what, "/rec/punch")) return;
+  Prof& p = *punchProf;
+  punchProf = nullptr;
+  oscSend(p, "confirm", 's', 0, nonce);
+  Serial.printf("confirmed %s\n", what);
+  if (punchStop) oscSend(p, "rec/stop", 0);
+  punchStop = false;
 }
 
 // ACT_SEND: one of the profile's own addresses (see MAX_SENDS in chorder_types.h).
@@ -870,11 +979,18 @@ static void choppaKey(Prof& p, uint8_t u) {
         if (p.bankBeforeHold < 0) p.bankBeforeHold = p.curBank;
         setBank(p, p.map[0][p.holdKeys[p.holdN - 1]].arg & 3);
       }
-      if (p.fxHeld[FX_PUNCH]) {
-        // /rec/punch records over chop n only and needs ARM; it runs the
-        // chop's length (or until stopped, with FLEX PUNCH on).
+      if (p.fxHeld[FX_PUNCH] || p.armHeld) {
+        // Momentary record over chop n: ARM on, FLEX PUNCH on (so the punch runs
+        // until /rec/stop, not the chop's length), punch; the pad's release stops it.
+        p.armUsed = true;
+        if (p.recKey) return;  // one take at a time
+        p.recKey = u;
         oscSend(p, "rec/arm", 'i', 1);
+        oscSend(p, "rec/flex-punch", 'i', 1);
         oscSend(p, "rec/punch", 'i', k.arg - 1);
+        punchProf = &p;
+        punchAt = millis();
+        punchStop = false;
         return;
       }
       float semi = (p.fxHeld[FX_UP12] ? 12.f : 0.f) - (p.fxHeld[FX_DOWN12] ? 12.f : 0.f);
@@ -909,7 +1025,9 @@ static void choppaKey(Prof& p, uint8_t u) {
       return;
     case ACT_PLAY: oscSend(p, "transport/play", 'i', 1); return;
     case ACT_STOP: oscSend(p, "pad/stop-all", 0); return;
-    case ACT_ARM: oscSend(p, "rec/arm", 0); return;
+    case ACT_ARM:  // a tap toggles ARM (on release); held, it makes pads record
+      if (p.armHeld++ == 0) p.armUsed = false;
+      return;
     case ACT_MODE: snprintf(path, sizeof(path), "mode/%s", MODES[k.arg % 3]); oscSend(p, path, 0); return;
     case ACT_SEND: sendSlot(p, k.arg, true); return;
     default: return;
@@ -919,6 +1037,16 @@ static void choppaKey(Prof& p, uint8_t u) {
 static void choppaKeyUp(Prof& p, uint8_t u) {
   const KeyAct k = p.downAct[u];
   p.downAct[u] = {ACT_NONE, 0};
+  if (k.act == ACT_PAD && p.recKey == u) {
+    p.recKey = 0;
+    if (punchProf == &p) punchStop = true;  // not confirmed yet: stop right after
+    else oscSend(p, "rec/stop", 0);
+    return;
+  }
+  if (k.act == ACT_ARM) {
+    if (p.armHeld && --p.armHeld == 0 && !p.armUsed) oscSend(p, "rec/arm", 0);
+    return;
+  }
   if (k.act == ACT_SEND) {
     sendSlot(p, k.arg, false);
     return;
@@ -1327,6 +1455,7 @@ static void clientTask(void*) {
   for (;;) {
     usb_host_client_handle_events(client, pdMS_TO_TICKS(5));
     choppaPoll();
+    appProbe();
     serialPoll();
     uint8_t addr;
     while (xQueueReceive(newAddrQ, &addr, 0) == pdTRUE) openDevice(addr);

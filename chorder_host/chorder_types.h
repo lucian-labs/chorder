@@ -41,4 +41,7 @@ struct Prof {
   uint8_t fxHeld[FX_COUNT];
   uint8_t layerHeld;
   uint8_t fxLevel[4];
+  uint8_t armHeld;  // ACT_ARM keys down: a pad pressed meanwhile records while held
+  bool armUsed;     // a pad recorded during this ARM hold (so its release is not a tap)
+  uint8_t recKey;   // the pad key recording right now, 0 = none
 };
