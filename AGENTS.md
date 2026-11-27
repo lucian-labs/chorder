@@ -4,7 +4,10 @@ A person plugs a USB keyboard into their chorder S3 and says something like *"I 
 
 Everything lives on the S3, per keyboard: its profile (name, keymap, OSC target, send slots) and its drawing (the layout). **Never edit or flash firmware for this.** A new keyboard needs only serial commands or a pasted JSON.
 
-## Two ways to deliver it
+## Three ways to deliver it
+
+**Add it to the layout registry** (no access to their computer needed): put the layout JSON in [layouts/](layouts/) with a `"name"` and a `"rev"` (raise it on every change), and map the keyboard's USB VID:PID to the file in [layouts/index.json](layouts/index.json) (uppercase hex, as the chorder page shows it next to the keyboard). The chorder page fetches the registry and writes the drawing to the S3 itself, through the cable it already holds: when the S3 has no drawing for that keyboard, or the file's rev is newer than the one applied in that browser. A drawing the person edited on the page is never replaced. GitHub serves the files with a 5-minute cache.
+
 
 **You can run commands on their computer** (Claude Code, a terminal agent):
 
